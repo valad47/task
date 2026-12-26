@@ -33,3 +33,21 @@ end
 It may a little slow down count of code repeating in second, but other your tasks will continue their work without troubles.
 
 Keep in mind, that you have to call `task.wait()` in your wrapped functions, in order to other wrapped functions do their jobs in "multi-thread".
+
+### Real threads
+
+`task.truethread(f, ...)` runs `f(...)` in parallel, in a forked copy of the process, and returns a future. `future:await()` pauses only the current task and returns `true` with the results, or `false` with the error:
+```
+task.spawn(function()
+    local future = task.truethread(function(n)
+        return heavy(n)
+    end, 42)
+    local ok, result = future:await()
+end)
+task.loop()
+```
+Like `task.wait()`, `await` works only inside `task.spawn()` functions, not inside `f` itself.
+
+`f` sees all variables, but its changes to them stay in the copy. It can return nil, booleans, numbers, strings, vectors, buffers and tables of these. Metatables are dropped. Returning functions, userdata, coroutines or cyclic tables gives an error.
+
+Not supported on Windows. Run the tests with `sh tests/run.sh`.

@@ -6,6 +6,8 @@ local delay_args = {}
 local jobs_count = 0
 local total_jobs = 0
 local steps = 0
+-- Unfinished futures. Weak, so an ignored future is collected and its pipe closed
+local futures = setmetatable({}, { __mode = "k" })
 
 local pprint = require_shared("pprint")
 
@@ -19,6 +21,8 @@ local task = {}
     task.SO_PREFIX = "vlm_"
     function task.__sleep() end
     function task.__time() end
+    function task.__fork() end
+    function task.__read() end
 
 local color = require_shared("color")
 
@@ -30,6 +34,20 @@ end
 local function get_address(t)
     local s = string.gsub(tostring(t), "thread: ", "")
     return tonumber(s)
+end
+
+local function poll(future)
+    if future.result then return end
+
+    local result = table.pack(task.__read(future.handle))
+    if not result[1] then return end
+
+    future.result = result
+    futures[future] = nil
+    for thread in future.waiters do
+        if coroutine.status(thread) == "suspended" then wait_poll[thread] = 0 end
+    end
+    table.clear(future.waiters)
 end
 
 function task.step()
@@ -56,6 +74,8 @@ function task.step()
             print(color("[ ERROR ]", 52), color(v[1], get_address(v[1])), err)
         end
     end
+
+    for future in futures do poll(future) end
 
     local time = task.__time()
     for i, v in wait_poll do
@@ -178,7 +198,29 @@ function task.loop()
     end
 end
 
-function task.truethread() end
+local Future = {}
+Future.__index = Future
+
+function Future:await()
+    local thread = coroutine.running()
+
+    if not table.find(jobs, thread) then
+        error("[ERROR] You cannot use \"await\" function outside of task.spawn() thread.", 2)
+    end
+
+    poll(self)
+    while not self.result do
+        self.waiters[thread] = true
+        coroutine.yield()
+    end
+    return table.unpack(self.result, 2, self.result.n)
+end
+
+function task.truethread(func, ...)
+    local future = setmetatable({ handle = task.__fork(func, ...), waiters = {} }, Future)
+    futures[future] = true
+    return future
+end
 
 function task.setdebug()
 	print(`\27[2J`)
