@@ -7,6 +7,7 @@
 #include <string.h>
 #include <errno.h>
 #include <sys/time.h>
+#include <sys/socket.h>
 #include <stdlib.h>
 #include <signal.h>
 
@@ -25,10 +26,13 @@ int vlm___time(lua_State *L) {
     return 1;
 }
 
-// Results travel from the child to the parent through a pipe:
-// size_t payload length, then ok byte, int value count, values.
+// The child and the parent exchange frames through a socket pair:
+// size_t payload length, then a FRAME_* byte. A message continues with one value,
+// a result with int value count and values. The result is the last frame of a child.
 // A value is its type byte plus data. A table is key/value pairs ended by a nil key.
 #define MAX_DEPTH 100
+
+enum { FRAME_ERROR, FRAME_OK, FRAME_MESSAGE };
 
 typedef struct {
     char *data;
@@ -78,11 +82,11 @@ static const char *encode(lua_State *L, int idx, Writer *w, const void **parents
     case LUA_TTABLE: {
         const void *self = lua_topointer(L, idx);
         for(int i = 0; i < depth; i++)
-            if(parents[i] == self) return "cannot return a cyclic table from truethread";
-        if(depth == MAX_DEPTH) return "table returned from truethread is nested too deeply";
+            if(parents[i] == self) return "cannot pass a cyclic table through truethread";
+        if(depth == MAX_DEPTH) return "table passed through truethread is nested too deeply";
         parents[depth] = self;
 
-        if(!lua_checkstack(L, 3)) return "stack overflow while returning from truethread";
+        if(!lua_checkstack(L, 3)) return "stack overflow while passing a table through truethread";
         lua_pushnil(L);
         while(lua_next(L, idx)) {
             const char *err = encode(L, -2, w, parents, depth + 1);
@@ -95,11 +99,11 @@ static const char *encode(lua_State *L, int idx, Writer *w, const void **parents
         return NULL;
     }
     case LUA_TFUNCTION:
-        return "cannot return a function from truethread";
+        return "cannot pass a function through truethread";
     case LUA_TTHREAD:
-        return "cannot return a coroutine from truethread";
+        return "cannot pass a coroutine through truethread";
     default:
-        return "cannot return userdata or other native values from truethread";
+        return "cannot pass userdata or other native values through truethread";
     }
 }
 
@@ -157,40 +161,109 @@ static void decode(lua_State *L, const char **p) {
     }
 }
 
-typedef struct {
+typedef struct Handle {
     int fd;
     size_t length;   // payload length, valid once header == sizeof(length)
     size_t header;   // received header bytes
     size_t received; // received payload bytes
     char *data;
+    Writer out;      // frames to send
+    size_t sent;     // bytes of out already sent
+    int broken;      // the other side does not read anymore
+    struct Handle *next;
 } Handle;
 
-static void handle_close(lua_State *L, void *ptr) {
-    Handle *h = ptr;
+// Handles of all children of this process
+static Handle *handles = NULL;
+
+// Connection of a child to its parent
+static Handle parent = { .fd = -1 };
+static int in_child = 0;
+
+static void handle_close(Handle *h) {
     if(h->fd >= 0) close(h->fd);
     free(h->data);
-    h->fd = -1;
-    h->data = NULL;
+    free(h->out.data);
+    *h = (Handle){ .fd = -1, .next = h->next };
 }
 
-// Write end of the pipe in a child, -1 in the main process
-static int result_fd = -1;
-
-static void send_result(const Writer *w) {
-    // The parent may have dropped the future: get EPIPE instead of dying
-    signal(SIGPIPE, SIG_IGN);
-
-    const char *parts[] = { (const char *)&w->size, w->data };
-    size_t sizes[] = { sizeof(w->size), w->size };
-    for(int i = 0; i < 2; i++) {
-        while(sizes[i] > 0) {
-            ssize_t n = write(result_fd, parts[i], sizes[i]);
-            if(n < 0 && errno == EINTR) continue;
-            if(n < 0) return;
-            parts[i] += n;
-            sizes[i] -= n;
+static void handle_free(lua_State *L, void *ptr) {
+    handle_close(ptr);
+    for(Handle **h = &handles; *h; h = &(*h)->next) {
+        if(*h == ptr) {
+            *h = (*h)->next;
+            break;
         }
     }
+}
+
+// nil means the parent of this process
+static Handle *check_handle(lua_State *L) {
+    if(lua_isnoneornil(L, 1)) {
+        if(!in_child) luaL_error(L, "task.parent works only inside of task.truethread() function");
+        return &parent;
+    }
+    Handle *h = lua_touserdata(L, 1);
+    if(!h) luaL_typeerror(L, 1, "truethread handle");
+    return h;
+}
+
+static size_t frame_begin(Handle *h, char kind) {
+    size_t start = h->out.size, length = 0;
+    put(&h->out, &length, sizeof(length));
+    put(&h->out, &kind, 1);
+    return start;
+}
+
+static void frame_end(Handle *h, size_t start) {
+    size_t length = h->out.size - start - sizeof(length);
+    memcpy(h->out.data + start, &length, sizeof(length));
+}
+
+typedef enum { CLOSED, PENDING, DONE } Status;
+
+// PENDING is possible only on the parent side, where the socket does not block
+static Status flush(Handle *h) {
+    if(h->fd < 0 || h->broken) return CLOSED;
+
+    while(h->sent < h->out.size) {
+        ssize_t n = send(h->fd, h->out.data + h->sent, h->out.size - h->sent, MSG_NOSIGNAL);
+        if(n < 0 && errno == EINTR) continue;
+        if(n < 0 && errno == EAGAIN) return PENDING;
+        if(n < 0) {
+            // Do not close: a result may still wait to be read
+            h->broken = 1;
+            break;
+        }
+        h->sent += n;
+    }
+    free(h->out.data);
+    h->out = (Writer){0};
+    h->sent = 0;
+    return h->broken ? CLOSED : DONE;
+}
+
+// Receives one frame into h->data
+static Status receive(Handle *h) {
+    while(h->fd >= 0) {
+        int in_header = h->header < sizeof(h->length);
+        char *to = in_header ? (char *)&h->length + h->header : h->data + h->received;
+        size_t left = in_header ? sizeof(h->length) - h->header : h->length - h->received;
+
+        ssize_t n = read(h->fd, to, left);
+        if(n < 0 && errno == EINTR) continue;
+        if(n < 0 && errno == EAGAIN) return PENDING;
+        if(n <= 0) break;
+
+        if(!in_header) {
+            h->received += n;
+            if(h->received == h->length) return DONE;
+        } else if((h->header += n) == sizeof(h->length)) {
+            h->data = malloc(h->length);
+            if(!h->data) break;
+        }
+    }
+    return CLOSED;
 }
 
 int setsig = 0;
@@ -204,18 +277,19 @@ int vlm___fork(lua_State *L) {
         signal(SIGCHLD, SIG_IGN);
     }
 
-    Handle *h = lua_newuserdatadtor(L, sizeof(Handle), handle_close);
-    *h = (Handle){ .fd = -1 };
+    Handle *h = lua_newuserdatadtor(L, sizeof(Handle), handle_free);
+    *h = (Handle){ .fd = -1, .next = handles };
+    handles = h;
     lua_insert(L, 1);
 
     int fds[2];
-    int failed = pipe2(fds, O_CLOEXEC);
+    int failed = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds);
     if(failed && (errno == EMFILE || errno == ENFILE)) {
-        // Unused futures keep their pipes open until they are collected
+        // Unused futures keep their sockets open until they are collected
         lua_gc(L, LUA_GCCOLLECT, 0);
-        failed = pipe2(fds, O_CLOEXEC);
+        failed = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds);
     }
-    if(failed) luaL_error(L, "Failed to create truethread pipe: %s", strerror(errno));
+    if(failed) luaL_error(L, "Failed to create truethread socket: %s", strerror(errno));
 
     lua_State *NL = lua_newthread(L);
     lua_insert(L, 1);
@@ -233,9 +307,11 @@ int vlm___fork(lua_State *L) {
     }
 
     close(fds[0]);
-    // A nested truethread must not keep the pipe of its parent open
-    if(result_fd >= 0) close(result_fd);
-    result_fd = fds[1];
+    // Inherited copies would hide from the other processes that a connection is closed
+    for(Handle *other = handles; other; other = other->next) handle_close(other);
+    handle_close(&parent);
+    parent.fd = fds[1];
+    in_child = 1;
 
     int status = lua_resume(NL, 0, nargs);
     char ok = status == LUA_OK;
@@ -252,69 +328,89 @@ int vlm___fork(lua_State *L) {
         lua_pop(NL, 1);
     }
 
-    Writer w = {0};
     const void *parents[MAX_DEPTH];
     const char *err = NULL;
     int first = lua_gettop(NL) - count + 1;
-    put(&w, &ok, 1);
-    put(&w, &count, sizeof(count));
+    size_t start = frame_begin(&parent, ok ? FRAME_OK : FRAME_ERROR);
+    put(&parent.out, &count, sizeof(count));
     for(int i = 0; i < count && !err; i++)
-        err = encode(NL, first + i, &w, parents, 0);
+        err = encode(NL, first + i, &parent.out, parents, 0);
 
     if(err) {
-        ok = 0;
+        parent.out.size = start;
         count = 1;
-        w.size = 0;
-        put(&w, &ok, 1);
-        put(&w, &count, sizeof(count));
+        frame_begin(&parent, FRAME_ERROR);
+        put(&parent.out, &count, sizeof(count));
         lua_settop(NL, 0);
         lua_pushstring(NL, err);
-        encode(NL, -1, &w, parents, 0);
+        encode(NL, -1, &parent.out, parents, 0);
     }
-    send_result(&w);
+    frame_end(&parent, start);
+    flush(&parent);
     exit(0);
 }
 
-// __read(handle) -> false while the child is running, then true, ok, ...
+static int push_status(lua_State *L, Status status) {
+    if(status == PENDING) lua_pushnil(L);
+    else lua_pushboolean(L, status == DONE);
+    return 1;
+}
+
+// __write(handle, value) -> true when sent, false when the other side is gone, nil when __flush must finish it
+int vlm___write(lua_State *L) {
+    Handle *h = check_handle(L);
+    if(lua_isnoneornil(L, 2)) luaL_error(L, "cannot send nil through truethread");
+    if(h->fd < 0 || h->broken) return push_status(L, CLOSED);
+
+    const void *parents[MAX_DEPTH];
+    size_t start = frame_begin(h, FRAME_MESSAGE);
+    const char *err = encode(L, 2, &h->out, parents, 0);
+    if(err) {
+        h->out.size = start;
+        luaL_error(L, "%s", err);
+    }
+    frame_end(h, start);
+    return push_status(L, flush(h));
+}
+
+// __flush(handle) -> same as __write
+int vlm___flush(lua_State *L) {
+    return push_status(L, flush(check_handle(L)));
+}
+
+// __read(handle) -> nothing when there is no complete frame, or "message", value, or "result", ok, ...
 int vlm___read(lua_State *L) {
-    Handle *h = lua_touserdata(L, 1);
-    if(!h) luaL_typeerror(L, 1, "truethread handle");
+    Handle *h = check_handle(L);
+    // Finishes a message whose sender was cancelled
+    flush(h);
 
-    while(h->fd >= 0) {
-        int in_header = h->header < sizeof(h->length);
-        char *to = in_header ? (char *)&h->length + h->header : h->data + h->received;
-        size_t left = in_header ? sizeof(h->length) - h->header : h->length - h->received;
-
-        ssize_t n = read(h->fd, to, left);
-        if(n < 0 && errno == EINTR) continue;
-        if(n < 0 && errno == EAGAIN) {
-            lua_pushboolean(L, 0);
-            return 1;
-        }
-        if(n <= 0) break;
-
-        if(!in_header) {
-            h->received += n;
-            if(h->received == h->length) {
-                const char *p = h->data;
-                int count;
-                lua_pushboolean(L, 1);
-                lua_pushboolean(L, *p++);
-                take(&p, &count, sizeof(count));
-                luaL_checkstack(L, count, "truethread result");
-                for(int i = 0; i < count; i++) decode(L, &p);
-                handle_close(L, h);
-                return count + 2;
-            }
-        } else if((h->header += n) == sizeof(h->length)) {
-            h->data = malloc(h->length);
-            if(!h->data) break;
-        }
+    Status status = receive(h);
+    if(status == PENDING) return 0;
+    if(status == CLOSED) {
+        handle_close(h);
+        lua_pushstring(L, "result");
+        lua_pushboolean(L, 0);
+        lua_pushstring(L, "truethread ended without a result");
+        return 3;
     }
 
-    handle_close(L, h);
-    lua_pushboolean(L, 1);
-    lua_pushboolean(L, 0);
-    lua_pushstring(L, "truethread ended without a result");
-    return 3;
+    const char *p = h->data;
+    char kind = *p++;
+    if(kind == FRAME_MESSAGE) {
+        lua_pushstring(L, "message");
+        decode(L, &p);
+        free(h->data);
+        h->data = NULL;
+        h->header = h->received = 0;
+        return 2;
+    }
+
+    int count;
+    take(&p, &count, sizeof(count));
+    lua_pushstring(L, "result");
+    lua_pushboolean(L, kind == FRAME_OK);
+    luaL_checkstack(L, count, "truethread result");
+    for(int i = 0; i < count; i++) decode(L, &p);
+    handle_close(h);
+    return count + 2;
 }

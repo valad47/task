@@ -6,7 +6,7 @@ local delay_args = {}
 local jobs_count = 0
 local total_jobs = 0
 local steps = 0
--- Unfinished futures. Weak, so an ignored future is collected and its pipe closed
+-- Unfinished futures. Weak, so an ignored future is collected and its socket closed
 local futures = setmetatable({}, { __mode = "k" })
 
 local pprint = require_shared("pprint")
@@ -23,6 +23,8 @@ local task = {}
     function task.__time() end
     function task.__fork() end
     function task.__read() end
+    function task.__write() end
+    function task.__flush() end
 
 local color = require_shared("color")
 
@@ -39,11 +41,18 @@ end
 local function poll(future)
     if future.result then return end
 
-    local result = table.pack(task.__read(future.handle))
-    if not result[1] then return end
+    -- One frame per call, so a child that sends nonstop cannot block the loop
+    local frame = table.pack(task.__read(future.handle))
+    if frame[1] == "message" then
+        future.last += 1
+        future.messages[future.last] = frame[2]
+    elseif frame[1] == "result" then
+        future.result = frame
+        futures[future] = nil
+    else
+        return
+    end
 
-    future.result = result
-    futures[future] = nil
     for thread in future.waiters do
         if coroutine.status(thread) == "suspended" then wait_poll[thread] = 0 end
     end
@@ -116,7 +125,8 @@ function task.spawn(functionOrThread, ...)
     return thread
 end
 
-function task.cancel(thread)
+function task.cancel(thread: thread)
+    wait_poll[thread] = nil
     coroutine.close(thread)
 end
 
@@ -201,12 +211,17 @@ end
 local Future = {}
 Future.__index = Future
 
-function Future:await()
+local function current_task(name)
     local thread = coroutine.running()
 
     if not table.find(jobs, thread) then
-        error("[ERROR] You cannot use \"await\" function outside of task.spawn() thread.", 2)
+        error(`[ERROR] You cannot use "{name}" function outside of task.spawn() thread.`, 3)
     end
+    return thread
+end
+
+function Future:await()
+    local thread = current_task("await")
 
     poll(self)
     while not self.result do
@@ -216,10 +231,58 @@ function Future:await()
     return table.unpack(self.result, 2, self.result.n)
 end
 
+-- Returns false if the child has already finished
+function Future:send(value)
+    current_task("send")
+
+    local sent = task.__write(self.handle, value)
+    while sent == nil do
+        task.wait()
+        sent = task.__flush(self.handle)
+    end
+    return sent
+end
+
+-- Returns nil when the child has finished and all its messages are received
+function Future:receive()
+    local thread = current_task("receive")
+
+    while self.first > self.last do
+        if self.result then return nil end
+        self.waiters[thread] = true
+        coroutine.yield()
+    end
+
+    local message = self.messages[self.first]
+    self.messages[self.first] = nil
+    self.first += 1
+    return message
+end
+
 function task.truethread(func, ...)
-    local future = setmetatable({ handle = task.__fork(func, ...), waiters = {} }, Future)
+    local future = setmetatable({
+        handle = task.__fork(func, ...),
+        waiters = {},
+        messages = {},
+        first = 1,
+        last = 0,
+    }, Future)
     futures[future] = true
     return future
+end
+
+-- The other end of a future, for use inside of a truethread function. Blocks the whole child
+task.parent = {}
+
+-- Returns false if the parent has dropped the future or exited
+function task.parent:send(value)
+    return task.__write(nil, value)
+end
+
+-- Returns nil if the parent has dropped the future or exited
+function task.parent:receive()
+    local kind, message = task.__read(nil)
+    return if kind == "message" then message else nil
 end
 
 function task.setdebug()

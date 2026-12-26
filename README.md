@@ -50,4 +50,24 @@ Like `task.wait()`, `await` works only inside `task.spawn()` functions, not insi
 
 `f` sees all variables, but its changes to them stay in the copy. It can return nil, booleans, numbers, strings, vectors, buffers and tables of these. Metatables are dropped. Returning functions, userdata, coroutines or cyclic tables gives an error.
 
+While `f` runs, both sides can exchange messages. Outside use the future, inside `f` use `task.parent`:
+```
+task.spawn(function()
+    local future = task.truethread(function()
+        while true do
+            local n = task.parent:receive()
+            if n == nil then break end
+            task.parent:send(heavy(n))
+        end
+    end)
+    future:send(42)
+    print(future:receive())
+end)
+task.loop()
+```
+- `send(value)` takes one value of the types above, except nil. It returns `false` if the other side is gone. `true` means the message was sent, not that it was read.
+- `receive()` waits for the next message. It returns nil when the other side is gone and there are no messages left.
+- `future:send()` and `future:receive()` pause only the current task and work only inside `task.spawn()` functions. `task.parent` functions block the whole copy.
+- Messages wait in memory until they are received, so receive them if `f` sends a lot.
+
 Not supported on Windows. Run the tests with `sh tests/run.sh`.
